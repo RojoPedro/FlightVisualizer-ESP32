@@ -1,464 +1,486 @@
-//Makerfabs MTE21R0 board-template main source file
+// Flight Visualizer ESP32 — Main Firmware
+// Target hardware: Makerfabs MaTouch MTE21R0 (ESP32-S3 + 2.1" 480x480 ST7701 round RGB TFT + rotary encoder + touch)
+// Note: Set Arduino IDE Sketchbook location to the parent `Tesi2/` folder so local libraries resolve cleanly.
 
+#include <Arduino.h>
 #include <Wire.h>
 #include <Arduino_GFX_Library.h>
-#include "touch.h"
 #include <lvgl.h>
 #include <ui.h>
+#include "touch.h"
 
-/*Don't forget to set Sketchbook location in File/Preferences to the path of your UI project (the parent foder of this INO file)*/
+// ---------------------------------------------------------------------------
+// Hardware & Display Configuration
+// ---------------------------------------------------------------------------
 
-
-enum BoardConstants {
+enum BoardConstants : int {
     LVGL_BUFFER_RATIO = 10,
-    I2C_SDA_PIN=17, I2C_SCL_PIN=18,
-    TOUCH_RST=-1, // 38
-    TOUCH_IRQ=-1, // 0
-    TFT_BL=38,
-    BUTTON_PIN=14,
-    ENCODER_CLK=13, // CLK
-    ENCODER_DT=10, // DT
+    I2C_SDA_PIN       = 17,
+    I2C_SCL_PIN       = 18,
+    TOUCH_RST_PIN     = -1,
+    TOUCH_IRQ_PIN     = -1,
+    TFT_BL_PIN        = 38,
+    BUTTON_PIN        = 14,
+    ENCODER_CLK_PIN   = 13,
+    ENCODER_DT_PIN    = 10
 };
 
+static constexpr uint16_t kScreenWidth = 480;
+static constexpr uint16_t kScreenHeight = 480;
+static constexpr size_t kScreenBufferPixels = (kScreenWidth * kScreenHeight) / LVGL_BUFFER_RATIO;
+static constexpr unsigned long kButtonDebounceMs = 50;
+static constexpr uint32_t kLvglTaskStackBytes = 20480;
+static constexpr UBaseType_t kLvglTaskPriority = 3;
+static constexpr BaseType_t kLvglTaskCore = 0;
+static constexpr TickType_t kLvglMutexTimeoutTicks = pdMS_TO_TICKS(50);
 
-static const uint16_t screenWidth = 480;
-static const uint16_t screenHeight = 480;
+static lv_color_t g_lvglDrawBuffer[kScreenBufferPixels];
 
-enum { SCREENBUFFER_SIZE_PIXELS = screenWidth * screenHeight / LVGL_BUFFER_RATIO };
-static lv_color_t buf [SCREENBUFFER_SIZE_PIXELS];
-
-Arduino_ESP32RGBPanel *bus = new Arduino_ESP32RGBPanel(
+Arduino_ESP32RGBPanel *g_rgbBus = new Arduino_ESP32RGBPanel(
     1 /* CS */, 46 /* SCK */, 0 /* SDA */,
     2 /* DE */, 42 /* VSYNC */, 3 /* HSYNC */, 45 /* PCLK */,
     11 /* R0 */, 15 /* R1 */, 12 /* R2 */, 16 /* R3 */, 21 /* R4 */,
-    39 /* G0/P22 */, 7 /* G1/P23 */, 47 /* G2/P24 */, 8 /* G3/P25 */, 48 /* G4/P26 */, 9 /* G5 */,
+    39 /* G0 */, 7 /* G1 */, 47 /* G2 */, 8 /* G3 */, 48 /* G4 */, 9 /* G5 */,
     4 /* B0 */, 41 /* B1 */, 5 /* B2 */, 40 /* B3 */, 6 /* B4 */
 );
 
-// Uncomment for 2.1" round display
-Arduino_ST7701_RGBPanel *gfx = new Arduino_ST7701_RGBPanel(
-    bus, GFX_NOT_DEFINED /* RST */, 0 /* rotation */,
-    false /* IPS */, 480 /* width */, 480 /* height */,
+Arduino_ST7701_RGBPanel *g_display = new Arduino_ST7701_RGBPanel(
+    g_rgbBus, GFX_NOT_DEFINED /* RST */, 0 /* rotation */,
+    false /* IPS */, kScreenWidth, kScreenHeight,
     st7701_type5_init_operations, sizeof(st7701_type5_init_operations),
     true /* BGR */,
     10 /* hsync_front_porch */, 8 /* hsync_pulse_width */, 50 /* hsync_back_porch */,
-    10 /* vsync_front_porch */, 8 /* vsync_pulse_width */, 20 /* vsync_back_porch */);
+    10 /* vsync_front_porch */, 8 /* vsync_pulse_width */, 20 /* vsync_back_porch */
+);
 
-//HARDWARE VARIABLES
-// Debounce time in milliseconds
-const unsigned long debounceDelay = 50;
-unsigned long lastDebounceTime = 0;
+// ---------------------------------------------------------------------------
+// Shared Telemetry & Runtime State
+// ---------------------------------------------------------------------------
 
-//Encoder state-variables:
-int counter = 0;
-int State;
-int old_State;
-int move_flag = 0;
-int button_flag = 0;
-int flesh_flag = 1;
-int currentScreen = 0;
+struct FlightTelemetry {
+    int waterTemp = 60;
+    int oilTemp = 0;
+    int fuelLeft = 28;
+    int gearPosition = 0; // 0 = UP, 1 = DOWN
+};
 
-//PLANE STATS
-int waterLevel = 60;
-int oilLevel = 0;
-int leftValue = 28;
+static FlightTelemetry g_telemetry;
+static int g_currentScreen = 0;
 
-//DEBUG VARIABLES (NOT NEEDED IN FINAL BUILD)
-int debugCounter = 0;
-bool waterDirection = true;
-bool oilDirection = true;
-bool leftDirection = true;
+// Recursive mutex protecting all LVGL calls across Core 0 (Task_TFT) and Core 1 (loop)
+static SemaphoreHandle_t g_lvglMutex = nullptr;
 
-int gear = 0;
+// Rotary encoder state shared with hardware ISR
+static volatile int g_encoderCounter = 0;
+static volatile int g_encoderPrevState = HIGH;
 
+// Button debounce state
+static unsigned long g_lastDebounceMs = 0;
+static bool g_buttonPressed = false;
 
+// ---------------------------------------------------------------------------
+// Forward Declarations
+// ---------------------------------------------------------------------------
 
-void setup ()
+void initPins();
+void IRAM_ATTR onEncoderInterrupt();
+void taskLvglHandler(void *pvParameters);
+static uint32_t lvglTickCallback();
+void lvglDisplayFlush(lv_display_t *disp, const lv_area_t *area, uint8_t *pixelmap);
+void lvglTouchpadRead(lv_indev_t *indevDriver, lv_indev_data_t *data);
+void lvglEncoderRead(lv_indev_t *indevDriver, lv_indev_data_t *data);
+
+bool parseFlightDataCsv();
+void refreshActiveScreen();
+void changeScreen(int screenNumber);
+void updateScreen1();
+void updateScreen2();
+void updateScreen3();
+void updateScreen4();
+void updatePanelGear(int newPosition);
+
+// ---------------------------------------------------------------------------
+// Arduino Lifecycle
+// ---------------------------------------------------------------------------
+
+void setup()
 {
-    USBSerial.begin( 115200 ); /* prepare for possible serial debug */
+    USBSerial.begin(115200);
 
-    String LVGL_Arduino = "Hello Arduino! ";
-    LVGL_Arduino += String('V') + lv_version_major() + "." + lv_version_minor() + "." + lv_version_patch();
-
-    pin_init();
-    gfx->begin();
+    g_lvglMutex = xSemaphoreCreateRecursiveMutex();
+    initPins();
+    g_display->begin();
 
     lv_init();
 
-    static lv_disp_t* disp;
-    disp = lv_display_create( screenWidth, screenHeight );
-    lv_display_set_buffers( disp, buf, NULL, SCREENBUFFER_SIZE_PIXELS * sizeof(lv_color_t), LV_DISPLAY_RENDER_MODE_PARTIAL );
-    lv_display_set_flush_cb( disp, my_disp_flush );
+    lv_display_t *disp = lv_display_create(kScreenWidth, kScreenHeight);
+    lv_display_set_buffers(
+        disp,
+        g_lvglDrawBuffer,
+        nullptr,
+        kScreenBufferPixels * sizeof(lv_color_t),
+        LV_DISPLAY_RENDER_MODE_PARTIAL
+    );
+    lv_display_set_flush_cb(disp, lvglDisplayFlush);
 
-    static lv_indev_t* indev;
-    indev = lv_indev_create();
-    lv_indev_set_type( indev, LV_INDEV_TYPE_POINTER );
-    lv_indev_set_read_cb( indev, my_touchpad_read );
+    lv_indev_t *touchIndev = lv_indev_create();
+    lv_indev_set_type(touchIndev, LV_INDEV_TYPE_POINTER);
+    lv_indev_set_read_cb(touchIndev, lvglTouchpadRead);
 
-    static lv_indev_t* indev2;
-    indev2 = lv_indev_create();
-    lv_indev_set_type( indev2, LV_INDEV_TYPE_ENCODER );
-    lv_indev_set_read_cb( indev2, my_encoder_read );
+    lv_indev_t *encoderIndev = lv_indev_create();
+    lv_indev_set_type(encoderIndev, LV_INDEV_TYPE_ENCODER);
+    lv_indev_set_read_cb(encoderIndev, lvglEncoderRead);
 
-
-    lv_tick_set_cb( my_tick_get_cb );
-
+    lv_tick_set_cb(lvglTickCallback);
 
     ui_init();
+    USBSerial.println(F("Flight Visualizer initialized"));
 
-    USBSerial.println( F("Setup done") );
-
-
-    xTaskCreatePinnedToCore( Task_TFT, "Task_TFT", 20480, NULL, 3, NULL, 0 );
+    xTaskCreatePinnedToCore(
+        taskLvglHandler,
+        "Task_TFT",
+        kLvglTaskStackBytes,
+        nullptr,
+        kLvglTaskPriority,
+        nullptr,
+        kLvglTaskCore
+    );
 }
 
-
-void loop ()
+void loop()
 {
-  parseFlightDataCSV();
-  //parseScreenChangeCSV();
-  
-  
-  
-  //DEBUG
-  //fakeLoopCSV();
-  //USBSerial.print(F(availableMemory));
-  delay(100);
+    if (parseFlightDataCsv())
+    {
+        refreshActiveScreen();
+    }
+    delay(100);
 }
 
+// ---------------------------------------------------------------------------
+// Serial CSV Telemetry Ingestion
+// Expected CSV payload per line: <time_s>,<speed_kmh>,<oil_temp>,<water_temp>
+// ---------------------------------------------------------------------------
 
-void refreshUI(){
-  if(currentScreen==0){
-    //Non fare nulla
-  } else if(currentScreen==1){
-    updateScreen1();
-  } else if (currentScreen==2){
-    updateScreen2();
-  } else if (currentScreen==3){
-    updateScreen3();
-  } else if (currentScreen==4){
-    updateScreen4();
-  }
-}
-
-void changeScreen(int screenNumber){
-  switch(screenNumber){
-    case 1:
-      lv_scr_load(ui_Screen1);
-      currentScreen=1;
-      break;
-    case 2:
-      lv_scr_load(ui_Screen2);
-      currentScreen=2;
-      break;
-    case 3:
-      lv_scr_load(ui_Screen3);
-      currentScreen=3;
-      break;
-    case 4:
-      lv_scr_load(ui_Screen4);
-      currentScreen=4;
-      break;
-  }
-}
-
-// ------------------------------ CSV FUNCTION --- CSV FUNCTIONS --- CSV FUNCTIONS --- CSV FUNCTIONS --------------------------------
-//FAKES NEW DATA IF NEEDED (call inside the loop with a delay)
-void fakeLoopCSV(){
-  oilVariance();
-  waterVariance();
-  leftVariance();
-  //if(debugCounter%80==0)gear=0;
-  //else gear=1;
-}
-
-void parseFlightDataCSV(){
-  if (USBSerial.available() > 0) {
-    // Read the incoming string
-    String inputString = USBSerial.readStringUntil('\n');
-
-    // Parse the CSV string into individual variables
-    int firstComma = inputString.indexOf(',');
-    int secondComma = inputString.indexOf(',', firstComma + 1);
-    int thirdComma = inputString.indexOf(',', secondComma + 1);
-
-    //var0 = inputString.substring(0, firstComma).toFloat(); // Time (s)
-    //var1 = inputString.substring(firstComma + 1, secondComma).toFloat(); // Speed (km/h)
-    oilLevel = inputString.substring(secondComma + 1, thirdComma).toInt(); // Fuel (liters)
-    waterLevel = inputString.substring(thirdComma + 1).toInt(); // water
-
-    refreshUI();
-    USBSerial.println(waterLevel);
-  }
-}
-
-//READ INCOMING SCREEN CHANGE CALLS (OR UI REFRESHES)
-void parseScreenChangeCSV(){
-  if (USBSerial.available() > 0) { // Controlla se ci sono dati disponibili
-    
-    int serialParameter = USBSerial.parseInt();
-    if(serialParameter>0 && serialParameter<=4) changeScreen(serialParameter);
-    else refreshUI();
-    //si passano solo i numeri.
-  }
-}
-
-// ------------------------------ TEST FUNCTIONS --- TEST FUNCTIONSS --- TEST FUNCTIONSS --- TEST FUNCTIONSS --------------------------------
-//TEST FUNCTIONS
-void waterVariance(){
-  if(waterDirection) waterLevel+=2;
-  else waterLevel-=2;
-  if(waterLevel>=200||waterLevel<=60)waterDirection=!waterDirection;
-}
-void oilVariance(){
-  if(oilDirection)oilLevel+=4;
-  else oilLevel-=4;
-  if(oilLevel>=180||oilLevel<=0)oilDirection=!oilDirection;
-}
-void leftVariance(){
-  if(leftDirection)leftValue+=3;
-  else leftValue-=3;
-  if(leftValue>=30||leftValue<=10)leftDirection=!leftDirection;
-}
-
-// FREE RAM check for debugging. SRAM for ATmega328p = 2048Kb.
-int availableMemory() {
-    // Use 1024 with ATmega168
-    int size = 2048;
-    byte *buf;
-    while ((buf = (byte *) malloc(--size)) == NULL);
-        free(buf);
-    return size;
-}
-
-void updateScreen1(){
-    //lv_label_set_text_fmt(ui_LabelWaterValue, "%d°",waterLevel);
-    lv_arc_set_value(ui_ArcWater, waterLevel);
-  
-    //lv_label_set_text_fmt(ui_LabelOilValue, "%d°",oilLevel);
-    lv_arc_set_value(ui_ArcOil, oilLevel);  
-    USBSerial.println(F("UpdateScreen1"));
-}
-
-void updateScreen2(){
-  lv_arc_set_value(ui_ArcFuelLeft, leftValue);
-  //lv_label_set_text_fmt(ui_LabelLeftValue, "%d", leftValue);
-  USBSerial.println(F("UpdateScreen2"));
-}
-
-void updateScreen3(){
-  updatePanelGear(gear);
-  //Update flap
-  //Update tutto
-   USBSerial.println(F("UpdateScreen3"));
-}
-
-void updateScreen4(){
-}
-
-void updateScreen5(){
-}
-
-//OUR FUNCTIONS 
-void updateWater(int newvalue)
+bool parseFlightDataCsv()
 {
-    lv_arc_set_value(ui_ArcWater, newvalue);
-    lv_label_set_text_fmt(ui_LabelWaterValue, "%d°", newvalue);
+    if (USBSerial.available() <= 0)
+    {
+        return false;
+    }
+
+    String line = USBSerial.readStringUntil('\n');
+    line.trim();
+    if (line.isEmpty())
+    {
+        return false;
+    }
+
+    const int firstComma = line.indexOf(',');
+    if (firstComma < 0) return false;
+
+    const int secondComma = line.indexOf(',', firstComma + 1);
+    if (secondComma < 0) return false;
+
+    const int thirdComma = line.indexOf(',', secondComma + 1);
+    if (thirdComma < 0) return false;
+
+    g_telemetry.oilTemp = line.substring(secondComma + 1, thirdComma).toInt();
+    g_telemetry.waterTemp = line.substring(thirdComma + 1).toInt();
+    return true;
 }
 
-void updateOil(int newvalue)
+// ---------------------------------------------------------------------------
+// Screen Navigation & Widget Updaters (Thread-Safe via g_lvglMutex)
+// ---------------------------------------------------------------------------
+
+static bool lockLvgl()
 {
-    lv_arc_set_value(ui_ArcOil, newvalue);
-    lv_label_set_text_fmt(ui_LabelOilValue, "%d", newvalue);
+    return (g_lvglMutex != nullptr) &&
+           (xSemaphoreTakeRecursive(g_lvglMutex, kLvglMutexTimeoutTicks) == pdTRUE);
 }
 
-void updateFuelPressure(float newvalue)
+static void unlockLvgl()
 {
-    lv_bar_set_value(ui_BarFuelPressure, newvalue, LV_ANIM_ON);
-    lv_label_set_text_fmt(ui_LabelFuelPressureValue, "%d", newvalue);
+    if (g_lvglMutex != nullptr)
+    {
+        xSemaphoreGiveRecursive(g_lvglMutex);
+    }
 }
 
-void updateArcFuelRight(int newvalue)
+void refreshActiveScreen()
 {
-    lv_arc_set_value(ui_ArcFuelRight, newvalue);
-    lv_label_set_text_fmt(ui_LabelRightValue, "%d", newvalue);
+    if (!lockLvgl())
+    {
+        return;
+    }
+
+    switch (g_currentScreen)
+    {
+        case 1:
+            updateScreen1();
+            break;
+        case 2:
+            updateScreen2();
+            break;
+        case 3:
+            updateScreen3();
+            break;
+        case 4:
+            updateScreen4();
+            break;
+        default:
+            break;
+    }
+
+    unlockLvgl();
 }
 
-void updateArcFuelLeft(int newvalue)
+void changeScreen(int screenNumber)
 {
-    lv_arc_set_value(ui_ArcFuelLeft, newvalue);
-    lv_label_set_text_fmt(ui_LabelLeftValue, "%d", newvalue);
+    if (!lockLvgl())
+    {
+        return;
+    }
+
+    switch (screenNumber)
+    {
+        case 1:
+            lv_scr_load(ui_Screen1);
+            g_currentScreen = 1;
+            break;
+        case 2:
+            lv_scr_load(ui_Screen2);
+            g_currentScreen = 2;
+            break;
+        case 3:
+            lv_scr_load(ui_Screen3);
+            g_currentScreen = 3;
+            break;
+        case 4:
+            lv_scr_load(ui_Screen4);
+            g_currentScreen = 4;
+            break;
+        default:
+            break;
+    }
+
+    unlockLvgl();
 }
 
-void updateFlap(int newvalue)
+void updateScreen1()
 {
-    lv_arc_set_value(ui_ArcFlap, newvalue);
-    lv_arc_set_value(ui_ArcFlapAngle, newvalue);
-    lv_label_set_text_fmt(ui_LabelPositionValue, "%d", newvalue);
+    lv_arc_set_value(ui_ArcWater, g_telemetry.waterTemp);
+    lv_arc_set_value(ui_ArcOil, g_telemetry.oilTemp);
 }
 
-void updateSpeed(int newvalue)
+void updateScreen2()
 {
-    lv_arc_set_value(ui_ArcSpeed, newvalue);
-    lv_label_set_text_fmt(ui_LabelSpeedValue, "%d", newvalue);
+    lv_arc_set_value(ui_ArcFuelLeft, g_telemetry.fuelLeft);
 }
 
-void updatePanelGear(int newposition)
+void updateScreen3()
 {
-    if (newposition == 0)
+    updatePanelGear(g_telemetry.gearPosition);
+}
+
+void updateScreen4()
+{
+    // Reserved for additional flight instruments
+}
+
+// Reusable LVGL instrument helpers
+void updateWater(int newValue)
+{
+    lv_arc_set_value(ui_ArcWater, newValue);
+    lv_label_set_text_fmt(ui_LabelWaterValue, "%d°", newValue);
+}
+
+void updateOil(int newValue)
+{
+    lv_arc_set_value(ui_ArcOil, newValue);
+    lv_label_set_text_fmt(ui_LabelOilValue, "%d°", newValue);
+}
+
+void updateFuelPressure(float newValue)
+{
+    const int barValue = static_cast<int>(newValue);
+    lv_bar_set_value(ui_BarFuelPressure, barValue, LV_ANIM_ON);
+    lv_label_set_text_fmt(ui_LabelFuelPressureValue, "%d", barValue);
+}
+
+void updateArcFuelRight(int newValue)
+{
+    lv_arc_set_value(ui_ArcFuelRight, newValue);
+    lv_label_set_text_fmt(ui_LabelRightValue, "%d", newValue);
+}
+
+void updateArcFuelLeft(int newValue)
+{
+    lv_arc_set_value(ui_ArcFuelLeft, newValue);
+    lv_label_set_text_fmt(ui_LabelLeftValue, "%d", newValue);
+}
+
+void updateFlap(int newValue)
+{
+    lv_arc_set_value(ui_ArcFlap, newValue);
+    lv_arc_set_value(ui_ArcFlapAngle, newValue);
+    lv_label_set_text_fmt(ui_LabelPositionValue, "%d", newValue);
+}
+
+void updateSpeed(int newValue)
+{
+    lv_arc_set_value(ui_ArcSpeed, newValue);
+    lv_label_set_text_fmt(ui_LabelSpeedValue, "%d", newValue);
+}
+
+void updatePanelGear(int newPosition)
+{
+    if (newPosition == 0)
     {
         lv_obj_set_style_bg_color(ui_PanelGearColor, lv_color_hex(0x00FF00), 0);
         lv_label_set_text_fmt(ui_LabelFlapDown, "UP");
     }
-    else if (newposition == 1)
+    else if (newPosition == 1)
     {
         lv_obj_set_style_bg_color(ui_PanelGearColor, lv_color_hex(0xFF0000), 0);
         lv_label_set_text_fmt(ui_LabelFlapDown, "DOWN");
     }
 }
 
-void updateSpeed1(int newvalue)
+void updateSpeed1(int newValue)
 {
-    lv_label_set_text_fmt(ui_LabelSpeedValue1, "%d", newvalue);
-    lv_arc_set_value(ui_ArcSpeed1, newvalue);
-}
-void updateAltitudeValue(int newvalue)
-{
-    lv_label_set_text_fmt(ui_LabelAltitudeValue, "%d", newvalue);
-}
-void updateQNHValue(int newvalue)
-{
-    lv_label_set_text_fmt(ui_LabelQNHValue, "%d", newvalue);
+    lv_label_set_text_fmt(ui_LabelSpeedValue1, "%d", newValue);
+    lv_arc_set_value(ui_ArcSpeed1, newValue);
 }
 
-// ------------------------------------------------------------------------------------- default
-
-void Task_TFT (void *pvParameters)
+void updateAltitudeValue(int newValue)
 {
-    while (1) {
-        lv_timer_handler();
-        vTaskDelay(10);
+    lv_label_set_text_fmt(ui_LabelAltitudeValue, "%d", newValue);
+}
+
+void updateQNHValue(int newValue)
+{
+    lv_label_set_text_fmt(ui_LabelQNHValue, "%d", newValue);
+}
+
+// ---------------------------------------------------------------------------
+// FreeRTOS Task & Hardware / LVGL Driver Callbacks
+// ---------------------------------------------------------------------------
+
+void taskLvglHandler(void *pvParameters)
+{
+    (void)pvParameters;
+    while (true)
+    {
+        if (lockLvgl())
+        {
+            lv_timer_handler();
+            unlockLvgl();
+        }
+        vTaskDelay(pdMS_TO_TICKS(10));
     }
 }
 
-//------------------------------------------------------------------------ default
-
-/*Set tick routine needed for LVGL internal timings*/
-static uint32_t my_tick_get_cb (void) { return millis(); }
-
-
-void pin_init ()
+static uint32_t lvglTickCallback()
 {
-    pinMode( TFT_BL, OUTPUT );
-    digitalWrite( TFT_BL, HIGH );
-
-    pinMode( ENCODER_CLK, INPUT_PULLUP );
-    pinMode( ENCODER_DT, INPUT_PULLUP );
-    old_State = digitalRead( ENCODER_CLK );
-
-    attachInterrupt( ENCODER_CLK, encoder_irq, CHANGE );
-
-    Wire.begin( I2C_SDA_PIN, I2C_SCL_PIN );
+    return millis();
 }
 
-/* Display flushing */
-void my_disp_flush (lv_display_t *disp, const lv_area_t *area, uint8_t *pixelmap)
+void initPins()
 {
-    uint32_t w = ( area->x2 - area->x1 + 1 );
-    uint32_t h = ( area->y2 - area->y1 + 1 );
+    pinMode(TFT_BL_PIN, OUTPUT);
+    digitalWrite(TFT_BL_PIN, HIGH);
 
-    gfx->draw16bitRGBBitmap( area->x1, area->y1, (uint16_t*) pixelmap, w, h );
+    pinMode(BUTTON_PIN, INPUT_PULLUP);
+    pinMode(ENCODER_CLK_PIN, INPUT_PULLUP);
+    pinMode(ENCODER_DT_PIN, INPUT_PULLUP);
 
-    lv_disp_flush_ready( disp );
+    g_encoderPrevState = digitalRead(ENCODER_CLK_PIN);
+    attachInterrupt(ENCODER_CLK_PIN, onEncoderInterrupt, CHANGE);
+
+    Wire.begin(I2C_SDA_PIN, I2C_SCL_PIN);
 }
 
-/*Read the touchpad*/
-void my_touchpad_read (lv_indev_t *indev_driver, lv_indev_data_t *data)
+void lvglDisplayFlush(lv_display_t *disp, const lv_area_t *area, uint8_t *pixelmap)
 {
-    int touchX = 0, touchY = 0;
+    const uint32_t width = static_cast<uint32_t>(area->x2 - area->x1 + 1);
+    const uint32_t height = static_cast<uint32_t>(area->y2 - area->y1 + 1);
 
-    if ( read_touch( &touchX, &touchY ) == 1 ) {
+    g_display->draw16bitRGBBitmap(area->x1, area->y1, reinterpret_cast<uint16_t *>(pixelmap), width, height);
+    lv_disp_flush_ready(disp);
+}
+
+void lvglTouchpadRead(lv_indev_t *indevDriver, lv_indev_data_t *data)
+{
+    (void)indevDriver;
+    int touchX = 0;
+    int touchY = 0;
+
+    if (read_touch(&touchX, &touchY) == 1)
+    {
         data->state = LV_INDEV_STATE_PR;
-
-        data->point.x = (uint16_t) touchX;
-        data->point.y = (uint16_t) touchY;
+        data->point.x = static_cast<uint16_t>(touchX);
+        data->point.y = static_cast<uint16_t>(touchY);
     }
-    else {
+    else
+    {
         data->state = LV_INDEV_STATE_REL;
     }
 }
 
-void my_encoder_read (lv_indev_t *drv, lv_indev_data_t *data)
+void lvglEncoderRead(lv_indev_t *indevDriver, lv_indev_data_t *data)
 {
-  static int lastButtonState = HIGH; // Previous state of the button
+    (void)indevDriver;
+    (void)data;
 
-    int buttonState = digitalRead(BUTTON_PIN);
+    static int lastButtonState = HIGH;
+    const int buttonState = digitalRead(BUTTON_PIN);
 
-    // Check if the button state has changed
-    if (buttonState != lastButtonState) {
-        lastDebounceTime = millis(); // Reset the debounce timer
-    }
-
-    // Only change the state if the debounce delay has passed
-    if ((millis() - lastDebounceTime) > debounceDelay) {
-        if (buttonState == LOW && button_flag == 0) {
-            // Button is pressed
-            button_flag = 1;
-            flesh_flag = 0;
-            USBSerial.println(F("Button PRESS"));
-
-        } else if (buttonState == HIGH && button_flag == 1) {
-            // Button is released
-            button_flag = 0;
-            flesh_flag = 1;
-            USBSerial.println(F("Button RELEASE"));
-
-            currentScreen++;
-            if(currentScreen>4){
-              currentScreen=1;
-            }
-            changeScreen(currentScreen);
-        }
-    }
-
-    lastButtonState = buttonState; // Save the current state as the last state
-}
-
-void encoder_irq()
-{
-    State = digitalRead( ENCODER_CLK );
-    if (State != old_State)
+    if (buttonState != lastButtonState)
     {
-        if ( digitalRead(ENCODER_DT) == State ) {
-            counter++;
-        } else {
-            counter--;
+        g_lastDebounceMs = millis();
+    }
+
+    if ((millis() - g_lastDebounceMs) > kButtonDebounceMs)
+    {
+        if (buttonState == LOW && !g_buttonPressed)
+        {
+            g_buttonPressed = true;
+        }
+        else if (buttonState == HIGH && g_buttonPressed)
+        {
+            g_buttonPressed = false;
+            g_currentScreen = (g_currentScreen >= 4) ? 1 : (g_currentScreen + 1);
+            changeScreen(g_currentScreen);
         }
     }
-    old_State = State; // the first position was changed
+
+    lastButtonState = buttonState;
 }
 
-void changeScreenTo0(lv_event_t * e){
-  currentScreen=0;
+void IRAM_ATTR onEncoderInterrupt()
+{
+    const int currentState = digitalRead(ENCODER_CLK_PIN);
+    if (currentState != g_encoderPrevState)
+    {
+        if (digitalRead(ENCODER_DT_PIN) == currentState)
+        {
+            g_encoderCounter = g_encoderCounter + 1;
+        }
+        else
+        {
+            g_encoderCounter = g_encoderCounter - 1;
+        }
+    }
+    g_encoderPrevState = currentState;
 }
 
-void changeScreenTo1(lv_event_t * e){
-  currentScreen=1;
-}
+// ---------------------------------------------------------------------------
+// SquareLine Studio LVGL Event Callbacks (declared extern "C" in ui_events.h)
+// ---------------------------------------------------------------------------
 
-void changeScreenTo2(lv_event_t * e){
-  currentScreen=2;
-}
-
-void changeScreenTo3(lv_event_t * e){
-  currentScreen=3;
-}
-
-void changeScreenTo4(lv_event_t * e){
-  currentScreen=4;
-}
-
-//counter++;
-  //          if(counter==5){
-    ////      }
-        //    changeScreen(counter);
+void changeScreenTo0(lv_event_t *e) { (void)e; g_currentScreen = 0; }
+void changeScreenTo1(lv_event_t *e) { (void)e; g_currentScreen = 1; }
+void changeScreenTo2(lv_event_t *e) { (void)e; g_currentScreen = 2; }
+void changeScreenTo3(lv_event_t *e) { (void)e; g_currentScreen = 3; }
+void changeScreenTo4(lv_event_t *e) { (void)e; g_currentScreen = 4; }

@@ -1,45 +1,54 @@
 #include "touch.h"
 
+namespace {
+constexpr uint16_t kTouchI2cAddress = 0x15;
+constexpr uint8_t kTouchDataRegister = 0x02;
+constexpr uint32_t kTouchPayloadLength = 7;
+constexpr int kTouchPressEvent = 2;
+} // namespace
+
 int read_touch(int *x, int *y)
 {
-    byte data_raw[7];
-    i2c_read(0x15, 0x02, data_raw, 7);
-
-    int event = data_raw[1] >> 6;
-
-    if (event == 2)
-    {
-        *x = (int)data_raw[2] + (int)(data_raw[1] & 0x0f) * 256;
-        *y = (int)data_raw[4] + (int)(data_raw[3] & 0x0f) * 256;
-
-        // for (int i = 0; i < 7; i++)
-        // {
-        //     USBSerial.printf("%02X\t", data_raw[i]);
-        // }
-        // USBSerial.println();
-
-        // USBSerial.print(x);
-        // USBSerial.print("\t");
-        // USBSerial.println(y);
-
-        return 1;
-    }
-    else
+    if (x == nullptr || y == nullptr)
     {
         return 0;
     }
+
+    uint8_t data_raw[kTouchPayloadLength] = {0};
+    if (i2c_read(kTouchI2cAddress, kTouchDataRegister, data_raw, kTouchPayloadLength) != 0)
+    {
+        return 0;
+    }
+
+    const int event = data_raw[1] >> 6;
+    if (event != kTouchPressEvent)
+    {
+        return 0;
+    }
+
+    *x = static_cast<int>(data_raw[2]) + static_cast<int>(data_raw[1] & 0x0F) * 256;
+    *y = static_cast<int>(data_raw[4]) + static_cast<int>(data_raw[3] & 0x0F) * 256;
+    return 1;
 }
 
 int i2c_read(uint16_t addr, uint8_t reg_addr, uint8_t *reg_data, uint32_t length)
 {
     Wire.beginTransmission(addr);
     Wire.write(reg_addr);
-    if (Wire.endTransmission(true))
-        return -1;
-    Wire.requestFrom(addr, length, true);
-    for (int i = 0; i < length; i++)
+    if (Wire.endTransmission(true) != 0)
     {
-        *reg_data++ = Wire.read();
+        return -1;
+    }
+
+    const uint32_t received = Wire.requestFrom(static_cast<uint8_t>(addr), static_cast<size_t>(length), true);
+    if (received < length)
+    {
+        return -1;
+    }
+
+    for (uint32_t i = 0; i < length; ++i)
+    {
+        reg_data[i] = static_cast<uint8_t>(Wire.read());
     }
     return 0;
 }
@@ -48,11 +57,9 @@ int i2c_write(uint8_t addr, uint8_t reg_addr, const uint8_t *reg_data, uint32_t 
 {
     Wire.beginTransmission(addr);
     Wire.write(reg_addr);
-    for (int i = 0; i < length; i++)
+    for (uint32_t i = 0; i < length; ++i)
     {
-        Wire.write(*reg_data++);
+        Wire.write(reg_data[i]);
     }
-    if (Wire.endTransmission(true))
-        return -1;
-    return 0;
+    return (Wire.endTransmission(true) == 0) ? 0 : -1;
 }

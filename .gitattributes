@@ -1,0 +1,3 @@
+# Mark third-party / generated libraries so GitHub language stats reflect application code
+Tesi2/libraries/** linguist-vendored=true
+*.svd binary linguist-generated=true
